@@ -2,12 +2,15 @@
 
 When Claude Code fills its context it compacts, and what survives is a generic summary. This replaces that with a purpose-built continuation brief written by **Nemotron 3 Ultra** reading the full session transcript — what the session was trying to do, what it established, what to do next, and which details cost time.
 
-Part of [Second Opinion](../README.md); it reuses that server's OpenRouter key and needs no configuration of its own beyond the allowlist below.
+It also hands the work over, not just the notes: `baton.py` lets Nemotron keep going against tests Claude left behind, and reports back for review when Claude returns.
+
+Python 3.10+, no dependencies, MIT. Companion to [Second Opinion](https://github.com/NehaTiwari25/Nemotron-3-Ultra-Claude) — if you run that, this reuses its OpenRouter key and needs no configuration of its own beyond the allowlist below.
 
 ## How it hooks in
 
 ```
-PreCompact   (auto, manual)            -> handoff.py capture   hand off: write the brief
+PreCompact   (auto, manual)             -> handoff.py capture   hand off: write the brief
+Stop                                    -> baton.py   hook      hand over: work the queue
 SessionStart (compact, startup, resume) -> handoff.py inject    hand back: brief + work done
 ```
 
@@ -66,11 +69,33 @@ One non-obvious detail lives in `run()`: the test command executes with a throwa
 
 It is still not an agent: no shell, no file discovery, one file, one action. Widening that is what makes a weak model dangerous — once it can edit the tests, the tests stop being a gate.
 
+## Handing over the work, not just the notes
+
+A brief preserves what Claude *knew*. It doesn't preserve momentum: when the context or the usage budget runs out mid-task, the work stops until it comes back. `baton.py` is the other half — a queue Claude leaves behind, handed to Nemotron on the `Stop` hook, with results waiting in the next session's brief.
+
+```bash
+python baton.py arm --task "..." --file src/thing.py --test "pytest tests/test_thing.py"
+python baton.py status
+python baton.py disarm
+```
+
+**Every queued task must carry a currently-failing test.** That isn't ceremony. Unattended edits need a definition of done the model can't talk its way past, and a failing test is the only one available: the patch survives if that test goes green and nothing else goes red, and is reverted otherwise. So Claude writes the test and Nemotron makes it pass — Claude still chooses what correct means while it's away, which is the only version of this that's honest about the risk. `arm` refuses a task whose test already passes, at arming time, while someone is still around to fix it rather than at 3am with nobody watching.
+
+Nemotron cannot pick its own work, touch any file but the one named per task, or decide a task is done. Queue cap is 8, because longer than that has stopped being a handover and become an unsupervised rewrite.
+
+Two details worth stealing:
+
+- **The hook detaches.** Working a queue can take half an hour, and a `Stop` hook that blocks for half an hour makes the session appear to hang on exit. It spawns the run and returns immediately.
+- **It keeps its own diffs**, in `~/.claude/handoff/baton/`. Telling the reviewer to run `git diff` assumes a git repo, and the project you most want this for may not be one.
+
+The allowlist applies here exactly as everywhere else — an unattended path is the last place to make an exception. A localhost `--base-url` skips it, because nothing leaves the machine; that's the right route for anything you wouldn't paste into a third-party API.
+
 ## Testing
 
 ```bash
 python test_handoff.py                       # 67 tests, no network, no API key
-python test_delegate.py                      # 22 tests, model stubbed
+python test_delegate.py                      # 36 tests, model stubbed
+python test_baton.py                         # 19 tests, runner stubbed
 python handoff.py test <transcript.jsonl>    # print a brief from a real transcript
 ```
 
@@ -91,8 +116,8 @@ If nothing appears, open `/hooks` once — the settings watcher only picks up di
 ## Install
 
 ```bash
-git clone https://github.com/NehaTiwari25/Nemotron-3-Ultra-Claude
-cd Nemotron-3-Ultra-Claude/handoff
+git clone https://github.com/NehaTiwari25/claude-context-handoff
+cd claude-context-handoff
 python test_handoff.py
 ```
 
@@ -109,13 +134,18 @@ Then add to `~/.claude/settings.json` (exec form, so Windows backslashes never r
       { "matcher": "compact", "hooks": [{ "type": "command", "command": "python", "args": ["<path>/handoff.py", "inject"], "timeout": 15 }] },
       { "matcher": "startup", "hooks": [{ "type": "command", "command": "python", "args": ["<path>/handoff.py", "inject"], "timeout": 15 }] },
       { "matcher": "resume",  "hooks": [{ "type": "command", "command": "python", "args": ["<path>/handoff.py", "inject"], "timeout": 15 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python", "args": ["<path>/baton.py", "hook"], "timeout": 20 }] }
     ]
   }
 }
 ```
 
+`Stop` is only needed if you want the takeover loop. It is a no-op on every stop unless a baton is armed, and it detaches rather than blocking the session from ending.
+
 `auto` and `manual` are separate entries on purpose — whether the matcher is a regex or an exact string is undocumented, and `"auto|manual"` would silently match neither if it is exact.
 
 Requires Python 3.10+ and nothing else. No dependencies.
 
-MIT, under the [repository licence](../LICENSE).
+MIT — see [LICENSE](LICENSE).
